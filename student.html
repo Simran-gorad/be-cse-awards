@@ -1,0 +1,519 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no">
+<title>BE CSE Awards — Vote</title>
+<link href="https://fonts.googleapis.com/css2?family=Cinzel+Decorative:wght@700;900&family=Crimson+Pro:ital,wght@0,400;0,600;1,400&display=swap" rel="stylesheet">
+<script src="firebase-config.js"></script>
+<script type="module">
+  import { initializeApp } from "https://www.gstatic.com/firebasejs/10.12.0/firebase-app.js";
+  import { getDatabase, ref, onValue, set, get, push, serverTimestamp } from "https://www.gstatic.com/firebasejs/10.12.0/firebase-database.js";
+
+  const app = initializeApp(FIREBASE_CONFIG);
+  const db = getDatabase(app);
+
+  // Apply theme
+  Object.entries(THEME).forEach(([k,v]) => document.documentElement.style.setProperty(`--${k}`, v));
+
+  let myName = null;
+  let myVotes = {}; // awardId -> optionId voted
+  let currentAward = null;
+
+  // ---- DOM refs ----
+  const joinScreen   = document.getElementById('join-screen');
+  const waitScreen   = document.getElementById('wait-screen');
+  const voteScreen   = document.getElementById('vote-screen');
+  const votedScreen  = document.getElementById('voted-screen');
+  const nameInput    = document.getElementById('name-input');
+  const joinBtn      = document.getElementById('join-btn');
+  const awardTitle   = document.getElementById('award-title');
+  const awardSub     = document.getElementById('award-sub');
+  const awardDesc    = document.getElementById('award-desc');
+  const optionsGrid  = document.getElementById('options-grid');
+  const timerEl      = document.getElementById('timer');
+  const timerBar     = document.getElementById('timer-bar');
+
+  // Sound
+  function playSound(id) {
+    const el = document.getElementById(id);
+    if (el) { el.currentTime = 0; el.play().catch(()=>{}); }
+  }
+
+  // Join
+  joinBtn.addEventListener('click', () => {
+    const n = nameInput.value.trim();
+    if (!n) { nameInput.classList.add('shake'); setTimeout(()=>nameInput.classList.remove('shake'),500); return; }
+    myName = n;
+    playSound('snd-join');
+    // Register in DB
+    const playerRef = ref(db, `players/${sanitize(n)}`);
+    set(playerRef, { name: n, joinedAt: serverTimestamp() });
+    showScreen(waitScreen);
+  });
+
+  nameInput.addEventListener('keydown', e => { if(e.key==='Enter') joinBtn.click(); });
+
+  function sanitize(s) { return s.replace(/[.#$[\]/]/g, '_'); }
+
+  function showScreen(el) {
+    [joinScreen, waitScreen, voteScreen, votedScreen].forEach(s => s.classList.remove('active'));
+    el.classList.add('active');
+  }
+
+  // Listen to game state
+  const stateRef = ref(db, 'gameState');
+  onValue(stateRef, snap => {
+    const state = snap.val();
+    if (!state) return;
+
+    if (state.phase === 'waiting' || state.phase === 'reveal' || !state.currentAwardId) {
+      if (myName) showScreen(waitScreen);
+      return;
+    }
+
+    if (state.phase === 'voting') {
+      const award = AWARDS.find(a => a.id === state.currentAwardId);
+      if (!award) return;
+      currentAward = award;
+
+      if (myVotes[award.id]) {
+        showScreen(votedScreen);
+        document.getElementById('voted-for').textContent = myVotes[award.id];
+        return;
+      }
+
+      renderVoteScreen(award, state);
+      showScreen(voteScreen);
+      startTimer(state.voteEndTime);
+    }
+
+    if (state.phase === 'locked') {
+      showScreen(votedScreen);
+      document.getElementById('voted-for').textContent = myVotes[currentAward?.id] || '...';
+    }
+  });
+
+  function renderVoteScreen(award, state) {
+    awardTitle.textContent = award.title;
+    awardSub.textContent = award.subtitle;
+    awardDesc.textContent = award.description;
+    optionsGrid.innerHTML = '';
+
+    if (award.mode === 'nominees') {
+      award.nominees.forEach(nom => {
+        const btn = makeOptionBtn(nom.id, nom.name, award);
+        optionsGrid.appendChild(btn);
+      });
+    } else {
+      // open mode - get registered players
+      const playersRef = ref(db, 'players');
+      get(playersRef).then(snap => {
+        const players = snap.val() || {};
+        optionsGrid.innerHTML = '';
+        Object.values(players).forEach(p => {
+          if (p.name === myName) return; // can't vote for yourself
+          const btn = makeOptionBtn(sanitize(p.name), p.name, award);
+          optionsGrid.appendChild(btn);
+        });
+      });
+    }
+  }
+
+  function makeOptionBtn(id, name, award) {
+    const btn = document.createElement('button');
+    btn.className = 'option-btn';
+    btn.innerHTML = `<span class="opt-name">${name}</span>`;
+    btn.addEventListener('click', () => {
+      if (myVotes[award.id]) return;
+      myVotes[award.id] = name;
+      // Write vote
+      const voteRef = ref(db, `votes/${award.id}/${id}`);
+      get(voteRef).then(s => {
+        set(voteRef, { name, count: (s.val()?.count || 0) + 1 });
+      });
+      // Add to surge tracker
+      push(ref(db, `surges/${award.id}`), { optionId: id, t: serverTimestamp() });
+      playSound('snd-vote');
+      showScreen(votedScreen);
+      document.getElementById('voted-for').textContent = name;
+    });
+    return btn;
+  }
+
+  let timerInterval = null;
+  function startTimer(endTime) {
+    if (timerInterval) clearInterval(timerInterval);
+    if (!endTime) return;
+    timerInterval = setInterval(() => {
+      const rem = Math.max(0, Math.ceil((endTime - Date.now()) / 1000));
+      timerEl.textContent = rem;
+      timerBar.style.width = (rem / 60 * 100) + '%';
+      if (rem <= 10) {
+        timerEl.classList.add('urgent');
+        timerBar.classList.add('urgent');
+      } else {
+        timerEl.classList.remove('urgent');
+        timerBar.classList.remove('urgent');
+      }
+      if (rem === 0) clearInterval(timerInterval);
+    }, 500);
+  }
+</script>
+<style>
+  :root {
+    --bg: #0a0a0f;
+    --surface: #13131f;
+    --border: #2a1a3e;
+    --accent: #c9a84c;
+    --accentGlow: #c9a84c44;
+    --danger: #8b0000;
+    --dangerGlow: #8b000066;
+    --text: #f0e6d3;
+    --textMuted: #7a6a5a;
+    --crown: #ffd700;
+  }
+
+  *, *::before, *::after { box-sizing: border-box; margin: 0; padding: 0; }
+
+  html, body {
+    height: 100%;
+    background: var(--bg);
+    color: var(--text);
+    font-family: 'Crimson Pro', Georgia, serif;
+    overflow: hidden;
+  }
+
+  /* Ash particles background */
+  body::before {
+    content: '';
+    position: fixed; inset: 0;
+    background: 
+      radial-gradient(ellipse at 20% 50%, #1a0a2e22 0%, transparent 60%),
+      radial-gradient(ellipse at 80% 20%, #2e0a0a22 0%, transparent 60%);
+    pointer-events: none;
+    z-index: 0;
+  }
+
+  .screen {
+    position: fixed; inset: 0;
+    display: flex; flex-direction: column;
+    align-items: center; justify-content: center;
+    padding: 20px;
+    opacity: 0; pointer-events: none;
+    transition: opacity 0.4s;
+    z-index: 1;
+    overflow-y: auto;
+  }
+  .screen.active { opacity: 1; pointer-events: all; }
+
+  /* ---- JOIN SCREEN ---- */
+  .join-logo {
+    font-family: 'Cinzel Decorative', serif;
+    font-size: clamp(1rem, 5vw, 1.4rem);
+    color: var(--accent);
+    text-align: center;
+    letter-spacing: 2px;
+    margin-bottom: 8px;
+    text-shadow: 0 0 20px var(--accentGlow);
+  }
+  .join-sub {
+    font-size: 0.85rem;
+    color: var(--textMuted);
+    text-align: center;
+    margin-bottom: 32px;
+    font-style: italic;
+  }
+  .join-card {
+    background: var(--surface);
+    border: 1px solid var(--border);
+    border-radius: 16px;
+    padding: 28px 24px;
+    width: 100%;
+    max-width: 340px;
+    box-shadow: 0 0 40px #00000088;
+  }
+  .join-card label {
+    display: block;
+    font-size: 0.8rem;
+    letter-spacing: 2px;
+    text-transform: uppercase;
+    color: var(--accent);
+    margin-bottom: 10px;
+  }
+  .join-card input {
+    width: 100%;
+    background: #0d0d18;
+    border: 1px solid var(--border);
+    border-radius: 10px;
+    padding: 14px 16px;
+    color: var(--text);
+    font-family: 'Crimson Pro', serif;
+    font-size: 1.1rem;
+    outline: none;
+    transition: border-color 0.2s, box-shadow 0.2s;
+    margin-bottom: 16px;
+  }
+  .join-card input:focus {
+    border-color: var(--accent);
+    box-shadow: 0 0 16px var(--accentGlow);
+  }
+  .join-card input.shake {
+    animation: shake 0.4s;
+    border-color: var(--danger);
+  }
+  .join-btn {
+    width: 100%;
+    padding: 14px;
+    background: linear-gradient(135deg, var(--danger), #5a0000);
+    border: 1px solid #ff000033;
+    border-radius: 10px;
+    color: var(--text);
+    font-family: 'Cinzel Decorative', serif;
+    font-size: 0.9rem;
+    letter-spacing: 2px;
+    cursor: pointer;
+    transition: transform 0.15s, box-shadow 0.15s;
+    box-shadow: 0 4px 20px var(--dangerGlow);
+  }
+  .join-btn:active { transform: scale(0.97); }
+
+  /* ---- WAIT SCREEN ---- */
+  .wait-icon {
+    font-size: 3rem;
+    margin-bottom: 16px;
+    animation: pulse 2s infinite;
+  }
+  .wait-title {
+    font-family: 'Cinzel Decorative', serif;
+    font-size: 1.1rem;
+    color: var(--accent);
+    text-align: center;
+    margin-bottom: 8px;
+  }
+  .wait-sub {
+    color: var(--textMuted);
+    font-style: italic;
+    text-align: center;
+    font-size: 0.95rem;
+  }
+  .wait-dots span {
+    display: inline-block;
+    animation: bounce 1.2s infinite;
+    color: var(--accent);
+    font-size: 1.5rem;
+  }
+  .wait-dots span:nth-child(2) { animation-delay: 0.2s; }
+  .wait-dots span:nth-child(3) { animation-delay: 0.4s; }
+
+  /* ---- VOTE SCREEN ---- */
+  #vote-screen {
+    justify-content: flex-start;
+    padding: 16px 16px 80px;
+    overflow-y: auto;
+  }
+  .vote-header {
+    width: 100%;
+    max-width: 400px;
+    margin-bottom: 16px;
+    text-align: center;
+  }
+  .vote-award-title {
+    font-family: 'Cinzel Decorative', serif;
+    font-size: clamp(0.9rem, 4vw, 1.2rem);
+    color: var(--accent);
+    line-height: 1.3;
+    margin-bottom: 4px;
+    text-shadow: 0 0 20px var(--accentGlow);
+  }
+  .vote-award-sub {
+    font-size: 0.8rem;
+    color: var(--textMuted);
+    letter-spacing: 1px;
+    text-transform: uppercase;
+    margin-bottom: 8px;
+  }
+  .vote-award-desc {
+    font-size: 0.88rem;
+    color: #9a8a7a;
+    font-style: italic;
+    line-height: 1.4;
+  }
+
+  /* Timer */
+  .timer-wrap {
+    width: 100%;
+    max-width: 400px;
+    margin-bottom: 14px;
+  }
+  .timer-top {
+    display: flex;
+    justify-content: space-between;
+    align-items: baseline;
+    margin-bottom: 6px;
+  }
+  .timer-label {
+    font-size: 0.7rem;
+    letter-spacing: 2px;
+    text-transform: uppercase;
+    color: var(--textMuted);
+  }
+  #timer {
+    font-family: 'Cinzel Decorative', serif;
+    font-size: 1.4rem;
+    color: var(--accent);
+    transition: color 0.3s;
+  }
+  #timer.urgent { color: var(--danger); animation: timerPulse 0.5s infinite; }
+  .timer-track {
+    height: 4px;
+    background: #1a1a2e;
+    border-radius: 4px;
+    overflow: hidden;
+  }
+  #timer-bar {
+    height: 100%;
+    background: linear-gradient(90deg, var(--danger), var(--accent));
+    border-radius: 4px;
+    transition: width 0.9s linear, background 0.5s;
+    width: 100%;
+  }
+  #timer-bar.urgent { background: var(--danger); }
+
+  /* Options grid */
+  #options-grid {
+    display: grid;
+    grid-template-columns: 1fr 1fr;
+    gap: 10px;
+    width: 100%;
+    max-width: 400px;
+  }
+  .option-btn {
+    background: var(--surface);
+    border: 1px solid var(--border);
+    border-radius: 12px;
+    padding: 16px 10px;
+    cursor: pointer;
+    transition: transform 0.15s, border-color 0.2s, box-shadow 0.2s;
+    text-align: center;
+    color: var(--text);
+    font-family: 'Crimson Pro', serif;
+    font-size: 1rem;
+    position: relative;
+    overflow: hidden;
+  }
+  .option-btn::before {
+    content: '';
+    position: absolute; inset: 0;
+    background: radial-gradient(circle at center, var(--accentGlow) 0%, transparent 70%);
+    opacity: 0;
+    transition: opacity 0.3s;
+  }
+  .option-btn:active {
+    transform: scale(0.95);
+    border-color: var(--accent);
+    box-shadow: 0 0 20px var(--accentGlow);
+  }
+  .option-btn:active::before { opacity: 1; }
+  .opt-name { font-weight: 600; display: block; }
+
+  /* ---- VOTED SCREEN ---- */
+  .voted-icon { font-size: 4rem; margin-bottom: 12px; animation: float 3s ease-in-out infinite; }
+  .voted-title {
+    font-family: 'Cinzel Decorative', serif;
+    font-size: 1rem;
+    color: var(--accent);
+    margin-bottom: 8px;
+    text-align: center;
+  }
+  .voted-name {
+    font-size: 1.4rem;
+    font-weight: 600;
+    color: var(--text);
+    text-align: center;
+    margin-bottom: 8px;
+  }
+  .voted-sub {
+    color: var(--textMuted);
+    font-style: italic;
+    text-align: center;
+    font-size: 0.9rem;
+  }
+
+  /* ---- ANIMATIONS ---- */
+  @keyframes shake {
+    0%,100%{transform:translateX(0)} 25%{transform:translateX(-8px)} 75%{transform:translateX(8px)}
+  }
+  @keyframes pulse {
+    0%,100%{opacity:1} 50%{opacity:0.4}
+  }
+  @keyframes bounce {
+    0%,100%{transform:translateY(0)} 50%{transform:translateY(-8px)}
+  }
+  @keyframes float {
+    0%,100%{transform:translateY(0)} 50%{transform:translateY(-10px)}
+  }
+  @keyframes timerPulse {
+    0%,100%{opacity:1} 50%{opacity:0.4}
+  }
+  @keyframes fadeUp {
+    from{opacity:0;transform:translateY(20px)} to{opacity:1;transform:translateY(0)}
+  }
+  .screen.active > * { animation: fadeUp 0.4s ease both; }
+</style>
+</head>
+<body>
+
+<!-- Hidden audio elements — replace src with your audio files -->
+<audio id="snd-join" src="sounds/join.mp3" preload="auto"></audio>
+<audio id="snd-vote" src="sounds/vote.mp3" preload="auto"></audio>
+
+<!-- JOIN SCREEN -->
+<div class="screen active" id="join-screen">
+  <div class="join-logo">⚔️ BE CSE Awards ⚔️</div>
+  <div class="join-sub">The night of reckoning has arrived.</div>
+  <div class="join-card">
+    <label for="name-input">Your Name</label>
+    <input type="text" id="name-input" placeholder="Enter your name..." maxlength="30" autocomplete="off" autocorrect="off" spellcheck="false">
+    <button class="join-btn" id="join-btn">ENTER THE ARENA</button>
+  </div>
+</div>
+
+<!-- WAIT SCREEN -->
+<div class="screen" id="wait-screen">
+  <div class="wait-icon">🕯️</div>
+  <div class="wait-title">You are in the room.</div>
+  <div class="wait-sub">The host controls the ceremony.<br>Sit tight. Your fate is being decided.</div>
+  <br>
+  <div class="wait-dots">
+    <span>·</span><span>·</span><span>·</span>
+  </div>
+</div>
+
+<!-- VOTE SCREEN -->
+<div class="screen" id="vote-screen">
+  <div class="vote-header">
+    <div class="vote-award-title" id="award-title"></div>
+    <div class="vote-award-sub" id="award-sub"></div>
+    <div class="vote-award-desc" id="award-desc"></div>
+  </div>
+  <div class="timer-wrap">
+    <div class="timer-top">
+      <span class="timer-label">Time Remaining</span>
+      <span id="timer">60</span>
+    </div>
+    <div class="timer-track"><div id="timer-bar"></div></div>
+  </div>
+  <div id="options-grid"></div>
+</div>
+
+<!-- VOTED SCREEN -->
+<div class="screen" id="voted-screen">
+  <div class="voted-icon">🗳️</div>
+  <div class="voted-title">Vote Registered.</div>
+  <div class="voted-name" id="voted-for">—</div>
+  <div class="voted-sub">Watch the board.<br>The people have spoken.</div>
+</div>
+
+</body>
+</html>

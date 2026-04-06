@@ -1,0 +1,1104 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>BE CSE Awards 2025 — Host</title>
+<link href="https://fonts.googleapis.com/css2?family=Cinzel+Decorative:wght@400;700;900&family=Cinzel:wght@400;600;700&family=Crimson+Pro:ital,wght@0,300;0,400;0,600;1,300;1,400&display=swap" rel="stylesheet">
+<script src="firebase-config.js"></script>
+<script type="module">
+import { initializeApp } from "https://www.gstatic.com/firebasejs/10.12.0/firebase-app.js";
+import { getDatabase, ref, onValue, set, get, push, serverTimestamp, remove } from "https://www.gstatic.com/firebasejs/10.12.0/firebase-database.js";
+
+const app = initializeApp(FIREBASE_CONFIG);
+const db  = getDatabase(app);
+
+// Apply theme from config
+Object.entries(THEME).forEach(([k,v]) => document.documentElement.style.setProperty(`--${k}`, v));
+
+// ─── STATE ──────────────────────────────────────────────
+let currentAwardIndex = -1;
+let currentVotes      = {};
+let voteTimerInterval = null;
+let surgeTracker      = {};
+let confettiInterval  = null;
+let particles         = [];
+let animFrame         = null;
+let playerCount       = 0;
+let playerNames       = [];
+
+// ─── CANVAS for particles ────────────────────────────────
+const canvas  = document.getElementById('particle-canvas');
+const ctx     = canvas.getContext('2d');
+function resizeCanvas() { canvas.width = innerWidth; canvas.height = innerHeight; }
+resizeCanvas(); window.addEventListener('resize', resizeCanvas);
+
+function spawnParticle(type='ash') {
+  const colors = type === 'confetti'
+    ? ['#ffd700','#c9a84c','#8b0000','#f0e6d3','#a0522d','#ff6b6b']
+    : ['#3a2a1a','#2a1a0a','#4a3a2a','#1a1a2e'];
+  particles.push({
+    x: Math.random()*canvas.width, y: -10,
+    vx: (Math.random()-0.5)*(type==='confetti'?6:1),
+    vy: Math.random()*2+1,
+    size: Math.random()*(type==='confetti'?8:3)+2,
+    color: colors[Math.floor(Math.random()*colors.length)],
+    alpha: 1, rot: Math.random()*360,
+    rotV: (Math.random()-0.5)*4,
+    type
+  });
+}
+
+function animateParticles() {
+  ctx.clearRect(0,0,canvas.width,canvas.height);
+  particles = particles.filter(p => p.alpha > 0.01);
+  particles.forEach(p => {
+    p.x += p.vx; p.y += p.vy; p.rot += p.rotV;
+    if(p.type==='confetti') p.vx += Math.sin(p.y*0.02)*0.1;
+    p.alpha -= p.type==='confetti' ? 0.004 : 0.003;
+    ctx.save();
+    ctx.globalAlpha = p.alpha;
+    ctx.translate(p.x, p.y);
+    ctx.rotate(p.rot*Math.PI/180);
+    ctx.fillStyle = p.color;
+    if(p.type==='confetti') {
+      ctx.fillRect(-p.size/2, -p.size/2, p.size, p.size*0.5);
+    } else {
+      ctx.beginPath(); ctx.arc(0,0,p.size,0,Math.PI*2); ctx.fill();
+    }
+    ctx.restore();
+  });
+  animFrame = requestAnimationFrame(animateParticles);
+}
+animateParticles();
+
+// Constant ash rain
+setInterval(()=>{ if(particles.length<80) spawnParticle('ash'); }, 200);
+
+// ─── SOUND ──────────────────────────────────────────────
+function playSound(id) {
+  const el = document.getElementById(id);
+  if(el){ el.currentTime=0; el.play().catch(()=>{}); }
+}
+function stopSound(id) {
+  const el = document.getElementById(id);
+  if(el){ el.pause(); el.currentTime=0; }
+}
+
+// ─── FIREBASE LISTENERS ─────────────────────────────────
+const stateRef   = ref(db,'gameState');
+const playersRef = ref(db,'players');
+const confRef    = ref(db,'confessions');
+
+onValue(playersRef, snap => {
+  const players = snap.val() || {};
+  playerCount = Object.keys(players).length;
+  playerNames = Object.values(players).map(p=>p.name);
+  document.getElementById('player-count').textContent = playerCount;
+});
+
+// Listen to confessions and show ticker
+onValue(confRef, snap => {
+  const confs = snap.val() || {};
+  const arr = Object.values(confs).map(c=>c.text).filter(Boolean);
+  updateTicker(arr);
+});
+
+// Listen to votes for current award live
+function listenToVotes(awardId) {
+  const votesRef = ref(db, `votes/${awardId}`);
+  onValue(votesRef, snap => {
+    currentVotes = snap.val() || {};
+    renderLiveBars();
+  });
+}
+
+// ─── SCREENS ────────────────────────────────────────────
+const introScreen   = document.getElementById('intro-screen');
+const awardScreen   = document.getElementById('award-screen');
+const votingScreen  = document.getElementById('voting-screen');
+const revealScreen  = document.getElementById('reveal-screen');
+const adminPanel    = document.getElementById('admin-panel');
+
+function showSection(el) {
+  [introScreen, awardScreen, votingScreen, revealScreen].forEach(s=>s.classList.remove('active'));
+  el.classList.add('active');
+}
+
+// ─── INTRO ──────────────────────────────────────────────
+document.getElementById('btn-start-ceremony').addEventListener('click', () => {
+  playSound('snd-gong');
+  showSection(awardScreen);
+  renderAwardList();
+  set(stateRef, { phase: 'waiting', currentAwardId: null });
+});
+
+function renderAwardList() {
+  const list = document.getElementById('award-list');
+  list.innerHTML = '';
+  AWARDS.forEach((a,i) => {
+    const btn = document.createElement('button');
+    btn.className = 'award-list-btn' + (i===currentAwardIndex?' active':'');
+    btn.innerHTML = `<span class="aw-num">${i+1}</span><span>${a.title}</span>`;
+    btn.addEventListener('click', () => launchAward(i));
+    list.appendChild(btn);
+  });
+}
+
+// ─── LAUNCH AWARD ───────────────────────────────────────
+function launchAward(index) {
+  currentAwardIndex = index;
+  const award = AWARDS[index];
+  stopSound('snd-suspense');
+  playSound('snd-reveal');
+
+  // Update admin list
+  document.querySelectorAll('.award-list-btn').forEach((b,i)=>{
+    b.classList.toggle('active', i===index);
+  });
+
+  // Show award title screen
+  showSection(awardScreen);
+
+  document.getElementById('display-award-num').textContent = `Award ${index+1} of ${AWARDS.length}`;
+  const titleEl = document.getElementById('display-award-title');
+  const subEl   = document.getElementById('display-award-sub');
+  const descEl  = document.getElementById('display-award-desc');
+
+  titleEl.textContent=''; subEl.textContent=''; descEl.textContent='';
+  setTimeout(()=>{ titleEl.textContent = award.title; }, 300);
+  setTimeout(()=>{ subEl.textContent   = award.subtitle; }, 700);
+  setTimeout(()=>{ descEl.textContent  = award.description; }, 1100);
+
+  set(stateRef, { phase:'waiting', currentAwardId: award.id });
+}
+
+// ─── START VOTING ────────────────────────────────────────
+document.getElementById('btn-start-vote').addEventListener('click', startVoting);
+
+function startVoting() {
+  const award = AWARDS[currentAwardIndex];
+  if (!award) return;
+  const voteEndTime = Date.now() + 60000;
+
+  set(stateRef, { phase:'voting', currentAwardId: award.id, voteEndTime });
+  playSound('snd-suspense');
+
+  showSection(votingScreen);
+
+  document.getElementById('voting-award-title').textContent = award.title;
+  document.getElementById('voting-award-sub').textContent   = award.subtitle;
+
+  // Build bars container
+  const barsEl = document.getElementById('vote-bars');
+  barsEl.innerHTML = '';
+
+  if(award.mode === 'nominees') {
+    award.nominees.forEach(nom => buildBar(barsEl, nom.id, nom.name));
+    listenToVotes(award.id);
+  } else {
+    // open mode — use registered players
+    get(playersRef).then(snap => {
+      const players = snap.val() || {};
+      Object.values(players).forEach(p => buildBar(barsEl, p.name.replace(/[.#$[\]/]/g,'_'), p.name));
+      listenToVotes(award.id);
+    });
+  }
+
+  startVoteTimer(voteEndTime);
+  listenSurges(award.id);
+}
+
+function buildBar(container, id, name) {
+  const row = document.createElement('div');
+  row.className = 'bar-row';
+  row.id = `bar-row-${id}`;
+  row.innerHTML = `
+    <div class="bar-info">
+      <span class="bar-name" id="bname-${id}">${name}</span>
+      <span class="bar-count" id="bcount-${id}">0</span>
+    </div>
+    <div class="bar-track">
+      <div class="bar-fill" id="bfill-${id}"></div>
+    </div>
+  `;
+  container.appendChild(row);
+}
+
+function renderLiveBars() {
+  const award = AWARDS[currentAwardIndex];
+  if(!award) return;
+
+  // Get all vote counts
+  const counts = {};
+  let max = 1;
+  Object.entries(currentVotes).forEach(([id, data]) => {
+    counts[id] = data.count || 0;
+    if(counts[id] > max) max = counts[id];
+  });
+
+  // Sort by votes for open mode (reorder DOM)
+  const barsEl = document.getElementById('vote-bars');
+  const rows = Array.from(barsEl.querySelectorAll('.bar-row'));
+  rows.sort((a,b) => {
+    const idA = a.id.replace('bar-row-','');
+    const idB = b.id.replace('bar-row-','');
+    return (counts[idB]||0) - (counts[idA]||0);
+  });
+  rows.forEach(r => barsEl.appendChild(r));
+
+  // Update each bar
+  rows.forEach((row, rank) => {
+    const id    = row.id.replace('bar-row-','');
+    const count = counts[id] || 0;
+    const pct   = (count / max * 100).toFixed(1);
+    const fillEl  = document.getElementById(`bfill-${id}`);
+    const countEl = document.getElementById(`bcount-${id}`);
+    const nameEl  = document.getElementById(`bname-${id}`);
+    if(!fillEl) return;
+
+    fillEl.style.width = pct + '%';
+    countEl.textContent = count;
+
+    // Rank styling
+    row.classList.remove('rank-1','rank-2','rank-3','rank-rest');
+    if(rank===0 && count>0)      { row.classList.add('rank-1'); }
+    else if(rank===1 && count>0) { row.classList.add('rank-2'); }
+    else if(rank===2 && count>0) { row.classList.add('rank-3'); }
+    else                          { row.classList.add('rank-rest'); }
+
+    // Crown for leader
+    const existingCrown = nameEl.querySelector('.live-crown');
+    if(rank===0 && count>0) {
+      if(!existingCrown) { const c=document.createElement('span'); c.className='live-crown'; c.textContent='👑'; nameEl.prepend(c); }
+    } else if(existingCrown) existingCrown.remove();
+  });
+}
+
+// ─── VOTE TIMER ─────────────────────────────────────────
+function startVoteTimer(endTime) {
+  if(voteTimerInterval) clearInterval(voteTimerInterval);
+  voteTimerInterval = setInterval(() => {
+    const rem = Math.max(0, Math.ceil((endTime - Date.now())/1000));
+    const timerEl = document.getElementById('host-timer');
+    const barEl   = document.getElementById('host-timer-bar');
+    if(timerEl) timerEl.textContent = rem;
+    if(barEl)   barEl.style.width   = (rem/60*100)+'%';
+    if(rem<=10) {
+      timerEl?.classList.add('urgent');
+      barEl?.classList.add('urgent');
+    }
+    if(rem===0) {
+      clearInterval(voteTimerInterval);
+      autoLockVotes();
+    }
+  }, 500);
+}
+
+function autoLockVotes() {
+  set(stateRef, { phase:'locked', currentAwardId: AWARDS[currentAwardIndex]?.id });
+  stopSound('snd-suspense');
+  playSound('snd-gong');
+  document.getElementById('btn-reveal-winner').classList.add('pulse');
+}
+
+// ─── SURGE DETECTION ────────────────────────────────────
+function listenSurges(awardId) {
+  surgeTracker = {};
+  const surgeRef = ref(db, `surges/${awardId}`);
+  onValue(surgeRef, snap => {
+    const all = snap.val() || {};
+    const now = Date.now();
+    // Group by optionId in last 3 seconds
+    Object.values(all).forEach(s => {
+      if(!surgeTracker[s.optionId]) surgeTracker[s.optionId] = [];
+      surgeTracker[s.optionId].push(s.t);
+    });
+    Object.entries(surgeTracker).forEach(([id, times]) => {
+      const recent = times.filter(t => now-t < 3000);
+      if(recent.length >= 3) showSurge(id);
+    });
+  });
+}
+
+function showSurge(optionId) {
+  const row = document.getElementById(`bar-row-${optionId}`);
+  if(!row || row.classList.contains('surge-active')) return;
+  row.classList.add('surge-active');
+  const badge = document.createElement('span');
+  badge.className='surge-badge'; badge.textContent='⚡ SURGE!';
+  row.appendChild(badge);
+  setTimeout(()=>{ row.classList.remove('surge-active'); badge.remove(); }, 2500);
+  playSound('snd-surge');
+}
+
+// ─── LOCK & REVEAL ──────────────────────────────────────
+document.getElementById('btn-lock-votes').addEventListener('click', () => {
+  clearInterval(voteTimerInterval);
+  set(stateRef, { phase:'locked', currentAwardId: AWARDS[currentAwardIndex]?.id });
+  stopSound('snd-suspense');
+  playSound('snd-gong');
+  document.getElementById('btn-reveal-winner').classList.add('pulse');
+});
+
+document.getElementById('btn-reveal-winner').addEventListener('click', revealWinner);
+
+function revealWinner() {
+  const award = AWARDS[currentAwardIndex];
+  if(!award) return;
+
+  // Find winner
+  let winner = null, winCount = 0;
+  Object.entries(currentVotes).forEach(([id,data]) => {
+    if((data.count||0) > winCount) { winCount=data.count; winner=data.name; }
+  });
+  if(!winner) winner = '???';
+
+  stopSound('snd-suspense');
+  playSound('snd-winner');
+
+  showSection(revealScreen);
+
+  // Blackout → reveal
+  const blackout = document.getElementById('reveal-blackout');
+  blackout.classList.add('active');
+  setTimeout(()=>{ blackout.classList.remove('active'); }, 800);
+
+  document.getElementById('reveal-award-title').textContent = award.title;
+  document.getElementById('reveal-award-sub').textContent   = award.subtitle;
+
+  const winEl = document.getElementById('reveal-winner-name');
+  winEl.textContent = '';
+  setTimeout(()=>{
+    winEl.textContent = winner;
+    winEl.classList.add('pop');
+    // Confetti explosion
+    for(let i=0;i<6;i++) setTimeout(()=>{ for(let j=0;j<15;j++) spawnParticle('confetti'); }, i*200);
+    playSound('snd-crowd');
+  }, 1200);
+
+  document.getElementById('reveal-tagline').textContent = '"The people have spoken."';
+}
+
+// ─── HOST VETO ──────────────────────────────────────────
+document.getElementById('btn-veto').addEventListener('click', () => {
+  const award = AWARDS[currentAwardIndex];
+  if(!award || Object.keys(currentVotes).length===0) return;
+  // Pick a random nominee/player and add 10 votes to them
+  const keys = Object.keys(currentVotes);
+  const target = keys[Math.floor(Math.random()*keys.length)];
+  const data   = currentVotes[target];
+  set(ref(db, `votes/${award.id}/${target}`), { name:data.name, count:(data.count||0)+10 });
+  showVetoAlert(data.name);
+  playSound('snd-surge');
+});
+
+function showVetoAlert(name) {
+  const el = document.getElementById('veto-alert');
+  el.textContent = `👿 HOST VETO ACTIVATED — +10 votes to ${name}`;
+  el.classList.add('show');
+  setTimeout(()=>el.classList.remove('show'), 3000);
+}
+
+// ─── SUDDEN DEATH (Tie) ──────────────────────────────────
+document.getElementById('btn-sudden-death').addEventListener('click', () => {
+  const el = document.getElementById('sudden-death-overlay');
+  el.classList.add('active');
+  playSound('snd-gong');
+  const award = AWARDS[currentAwardIndex];
+  // Reset votes for tiebreakers only
+  remove(ref(db, `votes/${award?.id}`));
+  remove(ref(db, `surges/${award?.id}`));
+  currentVotes = {};
+  const voteEndTime = Date.now() + 30000;
+  set(stateRef, { phase:'voting', currentAwardId: award?.id, voteEndTime, suddenDeath: true });
+  startVoteTimer(voteEndTime);
+  setTimeout(()=>el.classList.remove('active'), 3000);
+});
+
+// ─── CONFESSION TICKER ──────────────────────────────────
+function updateTicker(confs) {
+  if(!confs.length) return;
+  const ticker = document.getElementById('ticker-inner');
+  ticker.textContent = confs.map(c=>`"${c}"`).join('    ·    ');
+}
+
+// ─── ADMIN PANEL TOGGLE ──────────────────────────────────
+document.getElementById('btn-toggle-admin').addEventListener('click', () => {
+  adminPanel.classList.toggle('open');
+});
+
+// Build nominee editor in admin panel
+function buildAdminNomineeEditor() {
+  const container = document.getElementById('admin-nominees');
+  container.innerHTML = '';
+  AWARDS.forEach((a,i) => {
+    if(a.mode !== 'nominees') return;
+    const block = document.createElement('div');
+    block.className = 'admin-block';
+    block.innerHTML = `<div class="admin-block-title">${a.title}</div>`;
+    a.nominees.forEach((nom,j) => {
+      const inp = document.createElement('input');
+      inp.className = 'admin-input';
+      inp.value = nom.name;
+      inp.placeholder = `Nominee ${j+1}`;
+      inp.addEventListener('change', () => {
+        AWARDS[i].nominees[j].name = inp.value;
+        renderLiveBars();
+      });
+      block.appendChild(inp);
+    });
+    container.appendChild(block);
+  });
+}
+buildAdminNomineeEditor();
+
+// Add award button
+document.getElementById('btn-add-award').addEventListener('click', () => {
+  const title = document.getElementById('new-award-title').value.trim();
+  const sub   = document.getElementById('new-award-sub').value.trim();
+  const mode  = document.getElementById('new-award-mode').value;
+  if(!title) return;
+  const newAward = { id: 'custom_'+Date.now(), title, subtitle:sub, description:'', mode, nominees:[] };
+  if(mode==='nominees') {
+    for(let i=0;i<4;i++) newAward.nominees.push({ id:`n${i+1}`, name:`Nominee ${i+1}` });
+  }
+  AWARDS.push(newAward);
+  renderAwardList();
+  buildAdminNomineeEditor();
+  document.getElementById('new-award-title').value='';
+  document.getElementById('new-award-sub').value='';
+});
+
+// ─── CONFESSION SUBMIT ────────────────────────────────────
+document.getElementById('btn-send-confession').addEventListener('click', () => {
+  const text = document.getElementById('confession-input').value.trim();
+  if(!text) return;
+  push(confRef, { text, t: serverTimestamp() });
+  document.getElementById('confession-input').value='';
+});
+
+// ─── NEXT AWARD BTN ──────────────────────────────────────
+document.getElementById('btn-next-award').addEventListener('click', () => {
+  showSection(awardScreen);
+  renderAwardList();
+});
+
+</script>
+<style>
+:root {
+  --bg: #0a0a0f;
+  --surface: #13131f;
+  --border: #2a1a3e;
+  --accent: #c9a84c;
+  --accentGlow: #c9a84c44;
+  --danger: #8b0000;
+  --dangerGlow: #8b000066;
+  --text: #f0e6d3;
+  --textMuted: #7a6a5a;
+  --crown: #ffd700;
+  --silver: #aaaaaa;
+  --bronze: #cd7f32;
+}
+
+*, *::before, *::after { box-sizing: border-box; margin: 0; padding: 0; }
+html, body { width:100%; height:100%; overflow:hidden; background:var(--bg); color:var(--text); font-family:'Crimson Pro',Georgia,serif; }
+
+#particle-canvas { position:fixed; inset:0; pointer-events:none; z-index:0; }
+
+/* ── SCREENS ── */
+.screen { position:fixed; inset:0; opacity:0; pointer-events:none; transition:opacity 0.6s; z-index:1; display:flex; flex-direction:column; align-items:center; justify-content:center; }
+.screen.active { opacity:1; pointer-events:all; }
+
+/* ── INTRO ── */
+#intro-screen {
+  background: radial-gradient(ellipse at center, #1a0a2e 0%, #0a0a0f 70%);
+}
+.intro-crest { font-size: clamp(3rem,8vw,7rem); margin-bottom:20px; filter: drop-shadow(0 0 30px #c9a84c88); animation: floatSlow 4s ease-in-out infinite; }
+.intro-title {
+  font-family: 'Cinzel Decorative', serif;
+  font-size: clamp(1.5rem, 5vw, 4rem);
+  color: var(--accent);
+  text-align: center;
+  letter-spacing: 4px;
+  text-shadow: 0 0 40px var(--accentGlow), 0 0 80px var(--accentGlow);
+  margin-bottom: 12px;
+}
+.intro-year {
+  font-family: 'Cinzel', serif;
+  font-size: clamp(0.8rem, 2vw, 1.2rem);
+  letter-spacing: 8px;
+  color: var(--textMuted);
+  margin-bottom: 8px;
+}
+.intro-tagline {
+  font-style: italic;
+  color: #6a5a4a;
+  font-size: clamp(0.8rem, 1.5vw, 1rem);
+  margin-bottom: 40px;
+}
+.intro-divider {
+  width: 200px; height: 1px;
+  background: linear-gradient(90deg, transparent, var(--accent), transparent);
+  margin: 0 auto 40px;
+}
+.player-pill {
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: 100px;
+  padding: 8px 24px;
+  font-size: 0.9rem;
+  margin-bottom: 40px;
+  color: var(--textMuted);
+}
+.player-pill span { color: var(--accent); font-weight: 600; }
+.btn-start {
+  font-family: 'Cinzel Decorative', serif;
+  font-size: clamp(0.8rem, 1.5vw, 1rem);
+  letter-spacing: 3px;
+  padding: 18px 48px;
+  background: linear-gradient(135deg, var(--danger), #3a0000);
+  border: 1px solid #ff000033;
+  color: var(--text);
+  border-radius: 4px;
+  cursor: pointer;
+  box-shadow: 0 0 40px var(--dangerGlow), 0 4px 20px #00000088;
+  transition: transform 0.2s, box-shadow 0.2s;
+}
+.btn-start:hover { transform:scale(1.03); box-shadow:0 0 60px var(--dangerGlow); }
+
+/* ── AWARD ANNOUNCEMENT ── */
+#award-screen { background: #0a0a0f; }
+.award-left {
+  width: 28%;
+  height: 100%;
+  padding: 24px 20px;
+  background: var(--surface);
+  border-right: 1px solid var(--border);
+  overflow-y: auto;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+.award-right {
+  flex: 1;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  padding: 40px;
+  text-align: center;
+}
+#award-screen { flex-direction: row; align-items: stretch; justify-content: flex-start; }
+
+.award-panel-title {
+  font-family: 'Cinzel', serif;
+  font-size: 0.65rem;
+  letter-spacing: 3px;
+  text-transform: uppercase;
+  color: var(--textMuted);
+  padding: 0 4px 12px;
+  border-bottom: 1px solid var(--border);
+  margin-bottom: 4px;
+  display: flex; align-items: center; justify-content: space-between;
+}
+.award-list-btn {
+  width: 100%;
+  background: transparent;
+  border: 1px solid transparent;
+  border-radius: 8px;
+  padding: 10px 12px;
+  color: var(--textMuted);
+  font-family: 'Crimson Pro', serif;
+  font-size: 0.85rem;
+  text-align: left;
+  cursor: pointer;
+  transition: all 0.2s;
+  display: flex; align-items: center; gap: 10px;
+}
+.award-list-btn:hover { background:var(--border); color:var(--text); }
+.award-list-btn.active { background: linear-gradient(135deg,#1a0a0a,#2a0a0a); border-color:var(--danger); color:var(--accent); }
+.aw-num { font-size:0.7rem; color:var(--textMuted); width:18px; text-align:right; }
+
+.display-num {
+  font-family:'Cinzel',serif;
+  font-size:0.75rem;
+  letter-spacing:4px;
+  color:var(--textMuted);
+  margin-bottom:24px;
+  text-transform:uppercase;
+}
+.display-title {
+  font-family:'Cinzel Decorative',serif;
+  font-size:clamp(1.5rem,3.5vw,3rem);
+  color:var(--accent);
+  text-shadow:0 0 40px var(--accentGlow);
+  margin-bottom:16px;
+  line-height:1.2;
+  animation: fadeUp 0.6s ease both;
+}
+.display-sub {
+  font-family:'Cinzel',serif;
+  font-size:clamp(0.8rem,1.5vw,1.1rem);
+  letter-spacing:3px;
+  color:var(--textMuted);
+  text-transform:uppercase;
+  margin-bottom:20px;
+  animation: fadeUp 0.6s 0.4s ease both;
+  opacity:0; animation-fill-mode:both;
+}
+.display-desc {
+  max-width:600px;
+  font-style:italic;
+  color:#7a6a5a;
+  font-size:clamp(0.85rem,1.2vw,1rem);
+  line-height:1.6;
+  margin-bottom:40px;
+  animation: fadeUp 0.6s 0.8s ease both;
+  opacity:0; animation-fill-mode:both;
+}
+.btn-vote-start {
+  font-family:'Cinzel',serif;
+  letter-spacing:3px;
+  font-size:clamp(0.7rem,1.2vw,0.9rem);
+  padding:16px 40px;
+  background:linear-gradient(135deg,var(--danger),#5a0000);
+  border:1px solid #ff000044;
+  color:var(--text);
+  border-radius:4px;
+  cursor:pointer;
+  box-shadow:0 0 30px var(--dangerGlow);
+  transition:transform 0.2s;
+}
+.btn-vote-start:hover { transform:scale(1.03); }
+
+/* ── VOTING SCREEN ── */
+#voting-screen { flex-direction: column; padding:0; }
+.voting-header {
+  width:100%; padding:20px 40px 12px;
+  background: linear-gradient(180deg,var(--surface) 0%,transparent 100%);
+  border-bottom:1px solid var(--border);
+  display:flex; align-items:center; gap:20px; flex-wrap:wrap;
+}
+.voting-title-block { flex:1; }
+.voting-title {
+  font-family:'Cinzel Decorative',serif;
+  font-size:clamp(1rem,2.5vw,1.8rem);
+  color:var(--accent);
+  text-shadow:0 0 20px var(--accentGlow);
+}
+.voting-sub { font-size:0.85rem; color:var(--textMuted); letter-spacing:2px; text-transform:uppercase; }
+
+.timer-zone { display:flex; flex-direction:column; align-items:center; min-width:100px; }
+#host-timer {
+  font-family:'Cinzel Decorative',serif;
+  font-size:2.5rem;
+  color:var(--accent);
+  line-height:1;
+  transition:color 0.3s;
+}
+#host-timer.urgent { color:var(--danger); animation:timerPulse 0.5s infinite; }
+.host-timer-track { width:100px; height:4px; background:#1a1a2e; border-radius:4px; overflow:hidden; margin-top:4px; }
+#host-timer-bar { height:100%; background:linear-gradient(90deg,var(--danger),var(--accent)); transition:width 0.9s linear; }
+#host-timer-bar.urgent { background:var(--danger); }
+
+.host-controls { display:flex; gap:10px; }
+.ctrl-btn {
+  font-family:'Cinzel',serif;
+  font-size:0.65rem;
+  letter-spacing:2px;
+  padding:10px 18px;
+  border-radius:4px;
+  cursor:pointer;
+  transition:all 0.2s;
+  border:1px solid;
+}
+.ctrl-btn-lock { background:#1a0a0a; border-color:var(--danger); color:var(--danger); }
+.ctrl-btn-lock:hover { background:var(--danger); color:var(--text); }
+.ctrl-btn-reveal { background:#0a1a0a; border-color:#2d8a2d; color:#2d8a2d; }
+.ctrl-btn-reveal:hover { background:#1a5a1a; color:var(--text); }
+.ctrl-btn-reveal.pulse { animation:revealPulse 1s infinite; border-color:#3dbb3d; color:#3dbb3d; }
+.ctrl-btn-veto { background:#1a1a0a; border-color:#8a8a00; color:#aaaa00; }
+.ctrl-btn-veto:hover { background:#3a3a00; color:var(--text); }
+.ctrl-btn-death { background:#0a0a1a; border-color:#4a4a8a; color:#8a8aff; }
+.ctrl-btn-death:hover { background:#1a1a4a; color:var(--text); }
+
+/* Vote bars */
+.vote-bars-wrap {
+  flex:1; width:100%; padding:20px 40px;
+  overflow-y:auto;
+  display:flex; flex-direction:column; gap:10px;
+}
+.bar-row {
+  display:flex; flex-direction:column; gap:6px;
+  padding:12px 16px;
+  background:var(--surface);
+  border:1px solid var(--border);
+  border-radius:10px;
+  transition:all 0.4s;
+  position:relative;
+  overflow:hidden;
+}
+.bar-info { display:flex; justify-content:space-between; align-items:center; }
+.bar-name {
+  font-family:'Cinzel',serif;
+  font-size:clamp(0.75rem,1.2vw,1rem);
+  display:flex; align-items:center; gap:8px;
+  transition:color 0.4s;
+}
+.bar-count {
+  font-family:'Cinzel Decorative',serif;
+  font-size:1.1rem;
+  color:var(--accent);
+  min-width:30px;
+  text-align:right;
+}
+.bar-track { height:8px; background:#1a1a2e; border-radius:8px; overflow:hidden; }
+.bar-fill { height:100%; border-radius:8px; transition:width 0.6s cubic-bezier(0.4,0,0.2,1); background:linear-gradient(90deg,var(--danger),var(--accent)); width:0; }
+
+/* Rank styles */
+.rank-1 { border-color:#c9a84c88; box-shadow:0 0 20px var(--accentGlow); }
+.rank-1 .bar-fill { background:linear-gradient(90deg,#8b6914,var(--crown)); }
+.rank-1 .bar-name { color:var(--crown); }
+.rank-2 { border-color:#aaaaaa44; }
+.rank-2 .bar-fill { background:linear-gradient(90deg,#555,var(--silver)); }
+.rank-2 .bar-name { color:var(--silver); }
+.rank-3 .bar-fill { background:linear-gradient(90deg,#6b3a10,var(--bronze)); }
+.rank-3 .bar-name { color:var(--bronze); }
+.rank-rest { opacity:0.7; }
+
+.live-crown { font-size:1rem; animation:crownBob 0.8s ease-in-out infinite; }
+.surge-badge {
+  position:absolute; right:12px; top:50%; transform:translateY(-50%);
+  font-family:'Cinzel',serif;
+  font-size:0.7rem;
+  letter-spacing:2px;
+  color:#ffd700;
+  background:#1a1400;
+  border:1px solid #ffd70066;
+  border-radius:100px;
+  padding:4px 12px;
+  animation:fadeUp 0.3s ease;
+}
+.surge-active { box-shadow:0 0 20px #ffd70033; }
+
+/* ── REVEAL SCREEN ── */
+#reveal-screen { background:#000; }
+#reveal-blackout { position:fixed; inset:0; background:#000; opacity:0; pointer-events:none; transition:opacity 0.4s; z-index:10; }
+#reveal-blackout.active { opacity:1; }
+.reveal-pre {
+  font-family:'Cinzel',serif;
+  font-size:clamp(0.7rem,1.5vw,1rem);
+  letter-spacing:6px;
+  text-transform:uppercase;
+  color:var(--textMuted);
+  margin-bottom:16px;
+  animation: fadeUp 0.6s ease;
+}
+.reveal-award-title {
+  font-family:'Cinzel Decorative',serif;
+  font-size:clamp(1rem,3vw,2.2rem);
+  color:var(--accent);
+  text-shadow:0 0 40px var(--accentGlow);
+  margin-bottom:8px;
+  text-align:center;
+  animation: fadeUp 0.6s 0.3s ease both;
+}
+.reveal-award-sub {
+  font-family:'Cinzel',serif;
+  letter-spacing:3px;
+  color:var(--textMuted);
+  font-size:clamp(0.65rem,1vw,0.85rem);
+  margin-bottom:48px;
+  text-align:center;
+  animation: fadeUp 0.6s 0.5s ease both;
+}
+.reveal-winner {
+  font-family:'Cinzel Decorative',serif;
+  font-size:clamp(2rem,7vw,6rem);
+  color:var(--crown);
+  text-shadow:0 0 60px #ffd70088, 0 0 100px #ffd70044;
+  text-align:center;
+  line-height:1.1;
+  margin-bottom:24px;
+  min-height:80px;
+  animation: none;
+}
+.reveal-winner.pop { animation: winnerPop 0.8s cubic-bezier(0.175,0.885,0.32,1.275) both; }
+.reveal-tagline {
+  font-style:italic;
+  color:var(--textMuted);
+  font-size:clamp(0.8rem,1.5vw,1.1rem);
+  animation:fadeUp 0.6s 1.5s ease both;
+  opacity:0; animation-fill-mode:both;
+}
+.btn-next {
+  margin-top:40px;
+  font-family:'Cinzel',serif;
+  letter-spacing:3px;
+  font-size:0.8rem;
+  padding:14px 36px;
+  background:var(--surface);
+  border:1px solid var(--border);
+  color:var(--textMuted);
+  border-radius:4px;
+  cursor:pointer;
+  transition:all 0.2s;
+  animation:fadeUp 0.6s 2s ease both;
+  opacity:0; animation-fill-mode:both;
+}
+.btn-next:hover { border-color:var(--accent); color:var(--accent); }
+
+/* ── VETO ALERT ── */
+#veto-alert {
+  position:fixed; top:20px; left:50%; transform:translateX(-50%) translateY(-100px);
+  background:#1a1a00; border:1px solid #aaaa00;
+  color:#ffd700; font-family:'Cinzel',serif;
+  font-size:0.85rem; letter-spacing:2px;
+  padding:12px 24px; border-radius:8px;
+  transition:transform 0.4s; z-index:100;
+  box-shadow:0 0 30px #ffd70044;
+}
+#veto-alert.show { transform:translateX(-50%) translateY(0); }
+
+/* ── SUDDEN DEATH ── */
+#sudden-death-overlay {
+  position:fixed; inset:0; z-index:50;
+  background:#000;
+  display:flex; align-items:center; justify-content:center;
+  opacity:0; pointer-events:none;
+  transition:opacity 0.3s;
+}
+#sudden-death-overlay.active { opacity:1; }
+.sudden-death-text {
+  font-family:'Cinzel Decorative',serif;
+  font-size:clamp(2rem,8vw,6rem);
+  color:#8b0000;
+  text-shadow:0 0 60px #8b000088;
+  text-align:center;
+  animation:timerPulse 0.5s infinite;
+}
+
+/* ── TICKER ── */
+#ticker {
+  position:fixed; bottom:0; left:0; right:0; z-index:20;
+  background:#0d0d18;
+  border-top:1px solid var(--border);
+  padding:8px 0;
+  overflow:hidden;
+  font-style:italic;
+  font-size:0.85rem;
+  color:var(--textMuted);
+}
+#ticker-inner {
+  display:inline-block;
+  white-space:nowrap;
+  animation:ticker 40s linear infinite;
+  padding-left:100%;
+}
+
+/* ── ADMIN PANEL ── */
+#admin-panel {
+  position:fixed; right:-360px; top:0; bottom:0; width:360px;
+  background:#0d0d18;
+  border-left:1px solid var(--border);
+  z-index:30;
+  overflow-y:auto;
+  transition:right 0.3s;
+  padding:20px;
+  display:flex; flex-direction:column; gap:16px;
+}
+#admin-panel.open { right:0; }
+.admin-title {
+  font-family:'Cinzel',serif;
+  font-size:0.8rem;
+  letter-spacing:3px;
+  text-transform:uppercase;
+  color:var(--accent);
+  padding-bottom:12px;
+  border-bottom:1px solid var(--border);
+}
+.admin-section { display:flex; flex-direction:column; gap:8px; }
+.admin-section-label {
+  font-size:0.7rem;
+  letter-spacing:2px;
+  color:var(--textMuted);
+  text-transform:uppercase;
+}
+.admin-block { background:var(--surface); border-radius:8px; padding:12px; display:flex; flex-direction:column; gap:8px; }
+.admin-block-title { font-size:0.8rem; color:var(--accent); font-style:italic; }
+.admin-input {
+  background:#0a0a14;
+  border:1px solid var(--border);
+  border-radius:6px;
+  padding:8px 12px;
+  color:var(--text);
+  font-family:'Crimson Pro',serif;
+  font-size:0.9rem;
+  outline:none;
+  width:100%;
+}
+.admin-input:focus { border-color:var(--accent); }
+.admin-btn {
+  font-family:'Cinzel',serif;
+  font-size:0.65rem;
+  letter-spacing:2px;
+  padding:10px;
+  border-radius:6px;
+  cursor:pointer;
+  transition:all 0.2s;
+  background:var(--surface);
+  border:1px solid var(--border);
+  color:var(--textMuted);
+  width:100%;
+}
+.admin-btn:hover { border-color:var(--accent); color:var(--accent); }
+select.admin-input { cursor:pointer; }
+
+/* ── TOGGLE ADMIN BTN ── */
+#btn-toggle-admin {
+  position:fixed; top:20px; right:20px; z-index:40;
+  background:var(--surface);
+  border:1px solid var(--border);
+  color:var(--accent);
+  font-family:'Cinzel',serif;
+  font-size:0.65rem;
+  letter-spacing:2px;
+  padding:10px 16px;
+  border-radius:6px;
+  cursor:pointer;
+  transition:all 0.2s;
+}
+#btn-toggle-admin:hover { border-color:var(--accent); }
+
+/* ── ANIMATIONS ── */
+@keyframes floatSlow { 0%,100%{transform:translateY(0)} 50%{transform:translateY(-16px)} }
+@keyframes fadeUp { from{opacity:0;transform:translateY(20px)} to{opacity:1;transform:translateY(0)} }
+@keyframes timerPulse { 0%,100%{opacity:1} 50%{opacity:0.3} }
+@keyframes crownBob { 0%,100%{transform:translateY(0)} 50%{transform:translateY(-4px)} }
+@keyframes winnerPop { 0%{opacity:0;transform:scale(0.3)} 60%{transform:scale(1.1)} 80%{transform:scale(0.95)} 100%{opacity:1;transform:scale(1)} }
+@keyframes revealPulse { 0%,100%{box-shadow:none} 50%{box-shadow:0 0 20px #3dbb3d66} }
+@keyframes ticker { from{transform:translateX(0)} to{transform:translateX(-100%)} }
+</style>
+</head>
+<body>
+
+<!-- Audio — put your mp3 files in a /sounds/ folder -->
+<audio id="snd-gong"     src="sounds/gong.mp3"     preload="auto"></audio>
+<audio id="snd-suspense" src="sounds/suspense.mp3"  preload="auto" loop></audio>
+<audio id="snd-reveal"   src="sounds/reveal.mp3"    preload="auto"></audio>
+<audio id="snd-winner"   src="sounds/winner.mp3"    preload="auto"></audio>
+<audio id="snd-crowd"    src="sounds/crowd.mp3"      preload="auto"></audio>
+<audio id="snd-surge"    src="sounds/surge.mp3"     preload="auto"></audio>
+
+<canvas id="particle-canvas"></canvas>
+
+<!-- VETO ALERT -->
+<div id="veto-alert"></div>
+
+<!-- SUDDEN DEATH -->
+<div id="sudden-death-overlay">
+  <div class="sudden-death-text">⚡ SUDDEN DEATH ⚡</div>
+</div>
+
+<!-- ADMIN TOGGLE -->
+<button id="btn-toggle-admin">⚙ ADMIN</button>
+
+<!-- ADMIN PANEL -->
+<div id="admin-panel">
+  <div class="admin-title">Host Control Panel</div>
+
+  <div class="admin-section">
+    <div class="admin-section-label">Nominee Names</div>
+    <div id="admin-nominees"></div>
+  </div>
+
+  <div class="admin-section">
+    <div class="admin-section-label">Add New Award</div>
+    <div class="admin-block">
+      <input class="admin-input" id="new-award-title" placeholder="Award title (e.g. Chai Pe Charcha ☕)">
+      <input class="admin-input" id="new-award-sub"   placeholder="Subtitle">
+      <select class="admin-input" id="new-award-mode">
+        <option value="open">Open Class Vote</option>
+        <option value="nominees">Nominees Only</option>
+      </select>
+      <button class="admin-btn" id="btn-add-award">+ ADD AWARD</button>
+    </div>
+  </div>
+
+  <div class="admin-section">
+    <div class="admin-section-label">Anonymous Confession Ticker</div>
+    <div class="admin-block">
+      <input class="admin-input" id="confession-input" placeholder="Type a confession...">
+      <button class="admin-btn" id="btn-send-confession">SEND TO TICKER</button>
+    </div>
+  </div>
+</div>
+
+<!-- ════════════════════════ SCREENS ════════════════════════ -->
+
+<!-- INTRO -->
+<div class="screen active" id="intro-screen">
+  <div class="intro-crest">⚔️</div>
+  <div class="intro-title">BE CSE Awards</div>
+  <div class="intro-year">2 0 2 5</div>
+  <div class="intro-tagline">Four years. One night. No mercy.</div>
+  <div class="intro-divider"></div>
+  <div class="player-pill">🟢 <span id="player-count">0</span> students in the room</div>
+  <button class="btn-start" id="btn-start-ceremony">BEGIN THE CEREMONY</button>
+</div>
+
+<!-- AWARD ANNOUNCEMENT -->
+<div class="screen" id="award-screen">
+  <div class="award-left">
+    <div class="award-panel-title">
+      <span>Awards</span>
+    </div>
+    <div id="award-list"></div>
+  </div>
+  <div class="award-right">
+    <div class="display-num" id="display-award-num">Award 1 of 14</div>
+    <div class="display-title" id="display-award-title"></div>
+    <div class="display-sub"   id="display-award-sub"></div>
+    <div class="display-desc"  id="display-award-desc"></div>
+    <button class="btn-vote-start" id="btn-start-vote">▶ OPEN VOTING</button>
+  </div>
+</div>
+
+<!-- VOTING LIVE -->
+<div class="screen" id="voting-screen">
+  <div class="voting-header">
+    <div class="voting-title-block">
+      <div class="voting-title" id="voting-award-title"></div>
+      <div class="voting-sub"   id="voting-award-sub"></div>
+    </div>
+    <div class="timer-zone">
+      <div id="host-timer">60</div>
+      <div class="host-timer-track"><div id="host-timer-bar"></div></div>
+    </div>
+    <div class="host-controls">
+      <button class="ctrl-btn ctrl-btn-veto"  id="btn-veto">👿 VETO</button>
+      <button class="ctrl-btn ctrl-btn-death" id="btn-sudden-death">⚡ SUDDEN DEATH</button>
+      <button class="ctrl-btn ctrl-btn-lock"  id="btn-lock-votes">🔒 LOCK</button>
+      <button class="ctrl-btn ctrl-btn-reveal" id="btn-reveal-winner">🏆 REVEAL</button>
+    </div>
+  </div>
+  <div class="vote-bars-wrap" id="vote-bars"></div>
+</div>
+
+<!-- REVEAL -->
+<div class="screen" id="reveal-screen">
+  <div id="reveal-blackout"></div>
+  <div class="reveal-pre">And the winner is...</div>
+  <div class="reveal-award-title" id="reveal-award-title"></div>
+  <div class="reveal-award-sub"   id="reveal-award-sub"></div>
+  <div class="reveal-winner"      id="reveal-winner-name"></div>
+  <div class="reveal-tagline"     id="reveal-tagline"></div>
+  <button class="btn-next" id="btn-next-award">→ NEXT AWARD</button>
+</div>
+
+<!-- CONFESSION TICKER -->
+<div id="ticker"><div id="ticker-inner">Waiting for confessions...</div></div>
+
+</body>
+</html>
